@@ -9,7 +9,7 @@ const useStyles = createUseStyles({
     paddingLeft: '0',
   },
   linkEntry: {
-    color: 'white',
+    color: '#51283b',
     fontWeight: 400,
     marginBottom: 0,
     paddingBottom: 0,
@@ -20,7 +20,7 @@ const useStyles = createUseStyles({
     padding: '4px 8px',
     transition: 'none',
     '&:hover': {
-      color: 'white',
+      color: '#51283b',
       background: 'rgba(25,25,25,0.1)',
       cursor: 'pointer',
       borderRadius: '4px',
@@ -47,12 +47,11 @@ const useStyles = createUseStyles({
 
 const LinkEntry = props => {
   const s = useStyles();
+  const link = <a className={`${s.linkEntry} nav-link active pt-0`} href={`/${props.url}`}>
+    {props.children}
+  </a>;
   return <div className='col-3'>
-    <Link href={`/${props.url}`}>
-      <a className={`${s.linkEntry} nav-link active pt-0`}>
-        {props.children}
-      </a>
-    </Link>
+    {props.fullPageNavigation ? link : <Link href={`/${props.url}`}>{link}</Link>}
   </div>
 }
 
@@ -64,7 +63,7 @@ const NavigationLinks = props => {
         <LinkEntry url='games'>Games</LinkEntry>
         <LinkEntry url='catalog'>Catalog</LinkEntry>
         <LinkEntry url='develop'>Develop</LinkEntry>
-        <LinkEntry url='robux.aspx'>ROBUX</LinkEntry>
+        <LinkEntry url='404' fullPageNavigation>ROBUX</LinkEntry>
       </div>
     </div>
   </div>

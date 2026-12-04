@@ -1803,8 +1803,18 @@ Thank you for your understanding,
     [HttpPost("asset/re-render"), StaffFilter(Access.RequestAssetReRender)]
     public async Task RequestAssetReRender([Required, FromBody] ReRenderRequest request)
     {
+        if (request.assetId <= 0)
+            throw new StaffException("Invalid assetId");
+
         var details = await services.assets.GetAssetCatalogInfo(request.assetId);
-        services.assets.RenderAsset(request.assetId, details.assetType);
+        try
+        {
+            await services.assets.RenderAssetAsync(request.assetId, details.assetType);
+        }
+        catch (Exception e)
+        {
+            throw new StaffException($"Failed to render asset {request.assetId}: {e.Message}");
+        }
     }
     
     [HttpGet("asset/details"), StaffFilter(Access.GetProductDetails)]
@@ -1996,7 +2006,17 @@ Thank you for your understanding,
         if (!Enum.IsDefined(request.assetTypeId))
             throw new StaffException("Bad assetTypeId");
         var isPackage = request.assetTypeId == Type.Package;
-        var disableRender = isPackage;
+        var renderBeforeReturning = request.assetTypeId is
+            Type.Hat or
+            Type.Gear or
+            Type.HairAccessory or
+            Type.FaceAccessory or
+            Type.NeckAccessory or
+            Type.ShoulderAccessory or
+            Type.FrontAccessory or
+            Type.BackAccessory or
+            Type.WaistAccessory;
+        var disableRender = isPackage || renderBeforeReturning;
         IEnumerable<long>? packageAssetIds = null;
         
         if (!isPackage && request.rbxm == null)
@@ -2074,6 +2094,10 @@ Thank you for your understanding,
         await services.assets.SetItemPrice(assetDetails.assetId, request.price, null);
         await services.assets.UpdateAssetMarketInfo(assetDetails.assetId, request.isForSale, request.isLimited,
             request.isLimitedUnique, request.maxCopies, request.offsaleDeadline);
+        if (renderBeforeReturning)
+        {
+            await services.assets.RenderAssetAsync(assetDetails.assetId, request.assetTypeId);
+        }
         // return
         return assetDetails;
     }
@@ -2135,11 +2159,10 @@ Thank you for your understanding,
         {
             canUpload = true;
         }
-
         if (canUpload == false) throw new StaffException("Not authorized to modify this item");
         if (info.assetType == Type.Package) throw new StaffException("Cannot create an asset version for this type");
         var result = await services.assets.CreateAssetVersion(request.assetId, 1, request.rbxm.OpenReadStream());
-        services.assets.RenderAsset(request.assetId, info.assetType);
+        await services.assets.RenderAssetAsync(request.assetId, info.assetType);
         return result;
     }
 

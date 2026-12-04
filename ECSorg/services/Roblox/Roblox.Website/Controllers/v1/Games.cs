@@ -4,7 +4,10 @@ using Microsoft.AspNetCore.Mvc;
 using Roblox.Dto.Games;
 using Roblox.Exceptions;
 using Roblox.Models.Assets;
+using Roblox.Models.Groups;
+using Roblox.Services.App.FeatureFlags;
 using Roblox.Services.Exceptions;
+using Type = Roblox.Models.Assets.Type;
 
 namespace Roblox.Website.Controllers;
 
@@ -12,6 +15,26 @@ namespace Roblox.Website.Controllers;
 [Route("/apisite/games/v1")]
 public class GamesControllerV1 : ControllerBase
 {
+    private async Task<Roblox.Dto.Games.MultiGetUniverseEntry> GetEditableUniverse(long universeId)
+    {
+        var universe = (await services.games.MultiGetUniverseInfo(new[] {universeId})).FirstOrDefault();
+        if (universe == null)
+            throw new RecordNotFoundException();
+
+        if (universe.creatorType == CreatorType.User)
+        {
+            if (universe.creatorId != safeUserSession.userId)
+                throw new ForbiddenException();
+        }
+        else if (!await services.groups.DoesUserHavePermission(safeUserSession.userId, universe.creatorId,
+                     GroupPermission.ManageGroupGames))
+        {
+            throw new ForbiddenException();
+        }
+
+        return universe;
+    }
+
     [HttpGet("games")]
     public async Task<dynamic> MultiGetUniverseInfo(string universeIds)
     {
@@ -20,6 +43,64 @@ public class GamesControllerV1 : ControllerBase
         return new
         {
             data = result,
+        };
+    }
+
+    [HttpGet("universes/{universeId:long}/creator-assets")]
+    public async Task<dynamic> GetUniverseCreatorAssets(long universeId, Type assetType)
+    {
+        if (assetType is not (Type.Badge or Type.GamePass))
+            throw new BadRequestException();
+
+        await GetEditableUniverse(universeId);
+        return new
+        {
+            data = await services.games.GetUniverseCreatorAssets(universeId, assetType, includeUnapproved: true),
+        };
+    }
+
+    [HttpPost("universes/{universeId:long}/creator-assets")]
+    public async Task<dynamic> CreateUniverseCreatorAsset(long universeId,
+        [Required, FromForm] CreateUniverseCreatorAssetRequest request)
+    {
+        FeatureFlags.FeatureCheck(FeatureFlag.UploadContentEnabled);
+        if (request.assetType is not (Type.Badge or Type.GamePass))
+            throw new BadRequestException();
+        if (request.file == null || request.file.Length is <= 0 or > 10 * 1024 * 1024)
+            throw new BadRequestException(0, "The image must be smaller than 10 MB.");
+        if (request.assetType == Type.Badge && request.priceInRobux != null)
+            throw new BadRequestException(0, "Badges cannot be sold.");
+        if (request.priceInRobux is < 2 or > 1000000)
+            throw new BadRequestException(0, "Pass prices must be between 2 and 1,000,000 Robux.");
+
+        var universe = await GetEditableUniverse(universeId);
+        await using var stream = request.file.OpenReadStream();
+        if (await services.assets.ValidateImage(stream) == null)
+            throw new BadRequestException(0, "Upload a PNG or JPEG image.");
+
+        stream.Position = 0;
+        var asset = await services.assets.CreateAsset(request.name, request.description,
+            safeUserSession.userId, universe.creatorType, universe.creatorId, stream, request.assetType,
+            Roblox.Models.Assets.Genre.All, Roblox.Models.Assets.ModerationStatus.AwaitingApproval,
+            disableRender: true);
+        await services.games.AddUniverseCreatorAsset(universeId, asset.assetId);
+
+        var version = await services.assets.GetLatestAssetVersion(asset.assetId);
+        var thumbnailKey = version.contentUrl ??
+                           throw new InvalidOperationException("Created game asset has no image content.");
+        await services.assets.InsertOrReplaceThumbnail(asset.assetId, version.assetVersionId, thumbnailKey,
+            Roblox.Models.Assets.ModerationStatus.AwaitingApproval);
+
+        if (request.priceInRobux != null)
+        {
+            await services.assets.SetItemPrice(asset.assetId, request.priceInRobux, null);
+            await services.assets.UpdateAssetMarketInfo(asset.assetId, true, false, false, null, null);
+        }
+
+        return new
+        {
+            assetId = asset.assetId,
+            moderationStatus = asset.moderationStatus,
         };
     }
 
@@ -191,10 +272,65 @@ public class GamesControllerV1 : ControllerBase
         };
     }
 
+    [HttpPost("games/{universeId:long}/icon")]
+    public async Task SetGameIcon(long universeId, [Required, FromForm] IFormFile file)
+    {
+        FeatureFlags.FeatureCheck(FeatureFlag.UploadContentEnabled);
+        if (file.Length == 0 || file.Length > 10 * 1024 * 1024)
+            throw new BadRequestException(0, "The image must be smaller than 10 MB.");
+
+        var universe = await GetEditableUniverse(universeId);
+        await using var stream = file.OpenReadStream();
+        if (await services.assets.ValidateImage(stream) == null)
+            throw new BadRequestException(0, "Upload a PNG or JPEG image.");
+
+        stream.Position = 0;
+        await services.assets.SetGameIconFromStream(universe.rootPlaceId, stream);
+    }
+
+    [HttpPost("games/{universeId:long}/media")]
+    public async Task AddGameThumbnail(long universeId, [Required, FromForm] IFormFile file)
+    {
+        FeatureFlags.FeatureCheck(FeatureFlag.UploadContentEnabled);
+        if (file.Length == 0 || file.Length > 10 * 1024 * 1024)
+            throw new BadRequestException(0, "The image must be smaller than 10 MB.");
+
+        var universe = await GetEditableUniverse(universeId);
+        var imageCount = (await services.games.GetGameMedia(universe.rootPlaceId))
+            .Count(media => media.assetType == Type.Image);
+        if (imageCount >= 10)
+            throw new BadRequestException(0, "A game can have up to 10 thumbnails.");
+
+        await using var stream = file.OpenReadStream();
+        var imageInfo = await services.assets.ValidateImage(stream);
+        if (imageInfo == null)
+            throw new BadRequestException(0, "Upload a PNG or JPEG image.");
+
+        stream.Position = 0;
+        var creatorType = universe.creatorType;
+        var imageAsset = await services.assets.CreateAsset("Game Thumbnail", "Game thumbnail",
+            safeUserSession.userId, creatorType, universe.creatorId, stream, Type.Image, Genre.All,
+            ModerationStatus.AwaitingApproval);
+        stream.Position = 0;
+        await services.assets.InsertOrUpdateAssetVersionMetadataImage(imageAsset.assetVersionId,
+            (int)stream.Length, imageInfo.width, imageInfo.height, imageInfo.imageFormat,
+            await services.assets.GenerateImageHash(stream));
+        await services.games.AddGameImageMedia(universe.rootPlaceId, imageAsset.assetId);
+    }
+
     [HttpPatch("games/{universeId:long}/user-votes")]
     public async Task VoteOnUniverse(long universeId, [Required, FromBody] VoteRequest request)
     {
         var uni = (await services.games.MultiGetUniverseInfo(new[] {universeId})).FirstOrDefault();
         await services.assets.VoteOnAsset(uni.rootPlaceId, safeUserSession.userId, request.vote);
     }
+}
+
+public class CreateUniverseCreatorAssetRequest
+{
+    public string name { get; set; } = string.Empty;
+    public string? description { get; set; }
+    public Type assetType { get; set; }
+    public int? priceInRobux { get; set; }
+    public IFormFile file { get; set; } = null!;
 }

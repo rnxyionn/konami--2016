@@ -1,4 +1,6 @@
+using System.Collections.Concurrent;
 using System.ComponentModel.DataAnnotations;
+using System.Net;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
@@ -36,6 +38,9 @@ namespace Roblox.Website.Controllers
     [MVC.Route("/")]
     public class BypassController : ControllerBase
     {
+        private sealed record StudioAuthTicket(string sessionCookie, string sessionId, DateTimeOffset expiresAt);
+        private static readonly ConcurrentDictionary<string, StudioAuthTicket> studioAuthTickets = new();
+
         [HttpGet("internal/release-metadata")]
         public dynamic GetReleaseMetaData([Required] string requester)
         {
@@ -96,8 +101,11 @@ namespace Roblox.Website.Controllers
         }
 
         [HttpGet("asset")]
-        public async Task<MVC.ActionResult> GetAssetById(long id)
+        public async Task<MVC.ActionResult> GetAssetById(long id, Type? assetTypeId = null)
         {
+            if (assetTypeId is not null && assetTypeId is not Type.Image and not Type.Mesh)
+                throw new BadRequestException();
+
             // TODO: This endpoint needs to be updated to return a URL to the asset, not the asset itself.
             // The reason for this is so that cloudflare can cache assets without caching the response of this endpoint, which might be different depending on the client making the request (e.g. under 18 user, over 18 user, rcc, etc).
             var is18OrOver = false;
@@ -172,8 +180,9 @@ namespace Roblox.Website.Controllers
                     try
                     {
                         // Doesn't exist yet, so create it
-                        var migrationResult = await MigrateItem.MigrateItemFromRoblox(assetId.ToString(), false, null,
-                            new List<Type>()
+                        var allowedTypes = assetTypeId is { } hintedType
+                            ? new[] { hintedType }
+                            : new[]
                             {
                                 Type.Image,
                                 Type.Audio,
@@ -193,7 +202,19 @@ namespace Roblox.Website.Controllers
                                 Type.SwimAnimation,
                                 Type.WalkAnimation,
                                 Type.PoseAnimation,
-                            }, default, default, true);
+                            };
+                        ProductDataResponse? defaultResponse = assetTypeId is { } typeHint
+                            ? new ProductDataResponse
+                            {
+                                AssetTypeId = typeHint,
+                                Name = $"Asset{assetId}",
+                                Description = "Renderer dependency",
+                                Created = DateTime.UtcNow,
+                                Updated = DateTime.UtcNow,
+                            }
+                            : null;
+                        var migrationResult = await MigrateItem.MigrateItemFromRoblox(assetId.ToString(), false, null,
+                            allowedTypes, defaultResponse, doRender: false);
                         assetId = migrationResult.assetId;
                     }
                     catch (AssetTypeNotAllowedException)
@@ -205,11 +226,18 @@ namespace Roblox.Website.Controllers
                     }
                     catch (Exception e)
                     {
-                        // temporary failure? mark as invalid, but only temporarily
                         Writer.Info(LogGroup.AssetDelivery, "Failed to migrate asset " + assetId + " - " + e.Message + "\n" + e.StackTrace);
-                        await Services.Cache.distributed.StringSetAsync(invalidIdKey,
-                            "{}", TimeSpan.FromMinutes(1));
-                        throw new RobloxException(400, 0, "Asset is invalid or does not exist");
+                        var isTransientFailure =
+                            e is HttpRequestException { StatusCode: HttpStatusCode.TooManyRequests } ||
+                            e is OperationCanceledException;
+                        if (!isTransientFailure)
+                        {
+                            await Services.Cache.distributed.StringSetAsync(invalidIdKey,
+                                "{}", TimeSpan.FromMinutes(1));
+                            throw new RobloxException(400, 0, "Asset is invalid or does not exist");
+                        }
+
+                        throw new RobloxException(503, 0, "Asset delivery is temporarily unavailable");
                     }
                 }
                 details = await services.assets.GetAssetCatalogInfo(assetId);
@@ -454,10 +482,206 @@ namespace Roblox.Website.Controllers
             throw new NotImplementedException();
         }
 
-        [HttpGet("login/negotiate.ashx"), HttpGet("login/negotiateasync.ashx")]
-        public async Task Negotiate([Required, MVC.FromQuery] string suggest)
+        [HttpGetBypass("login/RequestAuth.ashx")]
+        public MVC.IActionResult RequestStudioAuth()
         {
-            var domain = Request.Headers["rbxauthenticationnegotiation"].FirstOrDefault();
+            if (userSession is null)
+                return Unauthorized();
+
+            var sessionCookie = Request.Cookies[SessionMiddleware.CookieName];
+            if (string.IsNullOrWhiteSpace(sessionCookie))
+                return Unauthorized();
+
+            var now = DateTimeOffset.UtcNow;
+            foreach (var ticket in studioAuthTickets)
+            {
+                if (ticket.Value.expiresAt <= now)
+                    studioAuthTickets.TryRemove(ticket.Key, out _);
+            }
+
+            if (studioAuthTickets.Count >= 2048)
+                return StatusCode((int)HttpStatusCode.TooManyRequests);
+
+            var ticketId = Convert.ToHexString(RandomNumberGenerator.GetBytes(32));
+            studioAuthTickets[ticketId] = new StudioAuthTicket(
+                sessionCookie,
+                userSession.sessionId,
+                now.AddMinutes(1));
+
+            Response.Headers.CacheControl = "no-store";
+            Response.Headers["Referrer-Policy"] = "no-referrer";
+            var negotiateUrl = $"{Configuration.BaseUrl.TrimEnd('/')}/Login/Negotiate.ashx?suggest={ticketId}";
+            return Content(negotiateUrl, "text/plain");
+        }
+
+        [HttpGet("login/negotiate.ashx"), HttpGet("login/negotiateasync.ashx")]
+        public async Task<MVC.IActionResult> Negotiate([Required, MVC.FromQuery] string suggest)
+        {
+            Response.Headers.CacheControl = "no-store";
+            if (!IsStudioAuthOrigin(Request.Headers["RBXAuthenticationNegotiation"].FirstOrDefault()))
+                return Unauthorized();
+
+            if (suggest.Length != 64 || !suggest.All(Uri.IsHexDigit) ||
+                !studioAuthTickets.TryRemove(suggest, out var ticket) ||
+                ticket.expiresAt <= DateTimeOffset.UtcNow)
+                return Unauthorized();
+
+            try
+            {
+                await services.users.GetSessionById(ticket.sessionId);
+            }
+            catch (RecordNotFoundException)
+            {
+                return Unauthorized();
+            }
+
+            Response.Cookies.Append(SessionMiddleware.CookieName, ticket.sessionCookie, new CookieOptions
+            {
+                Secure = Request.IsHttps || !IsDevelopmentEnvironment(),
+                HttpOnly = true,
+                IsEssential = true,
+                Path = "/",
+                SameSite = SameSiteMode.Lax,
+                Expires = DateTimeOffset.UtcNow.AddDays(364),
+            });
+            return Ok();
+        }
+
+        private static bool IsStudioAuthOrigin(string? header)
+        {
+            header = header?.Trim().TrimStart(':').Trim();
+            if (!Uri.TryCreate(Configuration.BaseUrl, UriKind.Absolute, out var configuredBaseUrl) ||
+                !Uri.TryCreate(header, UriKind.Absolute, out var requestedBaseUrl))
+                return false;
+
+            return string.Equals(configuredBaseUrl.Scheme, requestedBaseUrl.Scheme, StringComparison.OrdinalIgnoreCase) &&
+                   string.Equals(configuredBaseUrl.Host, requestedBaseUrl.Host, StringComparison.OrdinalIgnoreCase) &&
+                   configuredBaseUrl.Port == requestedBaseUrl.Port;
+        }
+
+        private static bool IsDevelopmentEnvironment()
+        {
+            return string.Equals(
+                Environment.GetEnvironmentVariable("ASPNETCORE_ENVIRONMENT"),
+                "Development",
+                StringComparison.OrdinalIgnoreCase);
+        }
+
+        [HttpGetBypass("game/GetCurrentUser.ashx")]
+        public MVC.ContentResult GetStudioCurrentUser()
+        {
+            return Content(userSession?.userId.ToString(System.Globalization.CultureInfo.InvariantCulture) ?? "0",
+                "text/plain");
+        }
+
+        [HttpGetBypass("game/logout.aspx")]
+        public MVC.IActionResult StudioLogout()
+        {
+            Response.Cookies.Delete(SessionMiddleware.CookieName, new CookieOptions
+            {
+                Secure = Request.IsHttps || !IsDevelopmentEnvironment(),
+                HttpOnly = true,
+                Path = "/",
+                SameSite = SameSiteMode.Lax,
+            });
+            return Ok();
+        }
+
+        [HttpGetBypass("ide/welcome")]
+        public MVC.IActionResult StudioWelcome()
+        {
+            return Redirect(userSession == null ? "/auth/login" : "/develop");
+        }
+
+        [HttpGetBypass("ide/publishas")]
+        [HttpGetBypass("ide/publishgameas")]
+        public MVC.IActionResult StudioPublishAs()
+        {
+            return Redirect(userSession == null ? "/auth/login" : "/internal/create-place");
+        }
+
+        [HttpGetBypass("ide/Upload.aspx")]
+        public MVC.IActionResult StudioUploadPage()
+        {
+            return Redirect(userSession == null ? "/auth/login" : "/internal/create-place");
+        }
+
+        [HttpGetBypass("game/edit.ashx")]
+        public async Task<MVC.ContentResult> EditGameStudio([Required] long PlaceID, long? upload = null,
+            long? universeId = null)
+        {
+            var placeId = upload ?? PlaceID;
+            var place = await services.assets.GetAssetCatalogInfo(placeId);
+            if (place.assetType != Type.Place ||
+                !await services.assets.CanUserModifyItem(placeId, safeUserSession.userId))
+            {
+                throw new RobloxException(403, 0, "Forbidden");
+            }
+
+            var actualUniverseId = await services.games.GetUniverseId(placeId);
+            if (universeId is { } requestedUniverseId && requestedUniverseId != actualUniverseId)
+                throw new BadRequestException();
+
+            var baseUrl = Configuration.BaseUrl.TrimEnd('/');
+            var script = string.Join("\n", new[]
+            {
+                "local visit = game:GetService(\"Visit\")",
+                $"pcall(function() game:SetPlaceID({placeId}) end)",
+                $"pcall(function() game:SetUniverseId({actualUniverseId}) end)",
+                $"pcall(function() visit:SetUploadUrl(\"{baseUrl}/Data/Upload.ashx?assetid={placeId}\") end)",
+                $"game:GetService(\"ScriptInformationProvider\"):SetAssetUrl(\"{baseUrl}/Asset/\")",
+                $"game:GetService(\"InsertService\"):SetAssetUrl(\"{baseUrl}/Asset/?id=%d\")",
+                $"game:GetService(\"InsertService\"):SetAssetVersionUrl(\"{baseUrl}/Asset/?assetversionid=%d\")",
+                $"game:Load(\"{baseUrl}/Asset/?id={placeId}\")",
+            });
+
+            return Content(script, "text/plain");
+        }
+
+        [HttpPostBypass("Data/Upload.ashx")]
+        [MVC.RequestSizeLimit(100 * 1024 * 1024)]
+        public async Task<MVC.ContentResult> UploadStudioPlace(long? assetid)
+        {
+            FeatureFlags.FeatureCheck(FeatureFlag.UploadContentEnabled);
+            if (assetid is null or <= 0)
+                throw new BadRequestException(0, "A place asset ID is required.");
+
+            var place = await services.assets.GetAssetCatalogInfo(assetid.Value);
+            if (place.assetType != Type.Place ||
+                !await services.assets.CanUserModifyItem(assetid.Value, safeUserSession.userId))
+            {
+                throw new RobloxException(403, 0, "Forbidden");
+            }
+
+            await using var uploadedPlace = new MemoryStream();
+            if (Request.HasFormContentType)
+            {
+                var form = await Request.ReadFormAsync();
+                var file = form.Files.FirstOrDefault();
+                if (file == null)
+                    throw new BadRequestException(0, "A place file is required.");
+                await file.CopyToAsync(uploadedPlace);
+            }
+            else
+            {
+                await Request.Body.CopyToAsync(uploadedPlace);
+            }
+
+            if (uploadedPlace.Length == 0)
+                throw new BadRequestException(0, "A place file is required.");
+
+            uploadedPlace.Position = 0;
+            if (!await services.assets.ValidateAssetFile(uploadedPlace, Type.Place))
+                throw new BadRequestException(0, "The uploaded file is not a valid place.");
+
+            uploadedPlace.Position = 0;
+            await using var convertedPlace = await services.assets.ConvertRobloxPlace(uploadedPlace);
+            if (convertedPlace.CanSeek)
+                convertedPlace.Position = 0;
+            await services.assets.CreateAssetVersion(assetid.Value, safeUserSession.userId, convertedPlace);
+            services.assets.RenderAsset(assetid.Value, Type.Place);
+
+            return Content(assetid.Value.ToString(), "text/plain");
         }
 
         [HttpGet("/auth/submit")]

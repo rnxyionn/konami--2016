@@ -20,6 +20,8 @@ using Roblox.Services.App.FeatureFlags;
 using Roblox.Services.DbModels;
 using Roblox.Services.Exceptions;
 using SixLabors.ImageSharp;
+using SixLabors.ImageSharp.PixelFormats;
+using SixLabors.ImageSharp.Processing;
 using AssetId = Roblox.Dto.Assets.AssetId;
 using MultiGetEntry = Roblox.Dto.Assets.MultiGetEntry;
 using Type = Roblox.Models.Assets.Type;
@@ -464,12 +466,57 @@ public class AssetsService : ServiceBase, IService
             ModerationStatus.AwaitingApproval);
     }
 
-    private async Task CreateAssetThumbnail(long assetId, CancellationToken? cancellationToken = null)
+    private async Task CreateAssetThumbnail(long assetId, Models.Assets.Type assetType,
+        CancellationToken? cancellationToken = null)
     {
         var latestVersion = await GetLatestAssetVersion(assetId);
-        var response = await Rendering.CommandHandler.RequestAssetThumbnail(assetId, cancellationToken);
+        Stream response;
+        for (var attempt = 1; ; attempt++)
+        {
+            try
+            {
+                response = await Rendering.CommandHandler.RequestAssetThumbnail(assetId, cancellationToken);
+                await ValidateAssetThumbnail(response, assetId);
+                break;
+            }
+            catch (Exception e)
+            {
+                Writer.Info(LogGroup.AssetRender, "Render attempt {0} failed for {1}:{2}: {3}", attempt, assetId,
+                    assetType, e.Message);
+                if (attempt >= 3) throw;
+                await Task.Delay(TimeSpan.FromSeconds(attempt), cancellationToken ?? CancellationToken.None);
+            }
+        }
+
         var key = await UploadAssetContent(response, Configuration.ThumbnailsDirectory, "png");
         await InsertOrReplaceThumbnail(assetId, latestVersion.assetVersionId, key, ModerationStatus.ReviewApproved);
+    }
+
+    private static async Task ValidateAssetThumbnail(Stream response, long assetId)
+    {
+        response.Position = 0;
+        using var image = await Image.LoadAsync<Rgba32>(response);
+        if (image.Width < 2 || image.Height < 2)
+            throw new InvalidDataException($"Renderer returned an invalid thumbnail for asset {assetId}");
+
+        var firstPixel = image[0, 0];
+        var hasVisibleVariation = false;
+        for (var y = 0; y < image.Height && !hasVisibleVariation; y++)
+        {
+            for (var x = 0; x < image.Width; x++)
+            {
+                if (!image[x, y].Equals(firstPixel))
+                {
+                    hasVisibleVariation = true;
+                    break;
+                }
+            }
+        }
+
+        if (!hasVisibleVariation)
+            throw new InvalidDataException($"Renderer returned a blank thumbnail for asset {assetId}");
+
+        response.Position = 0;
     }
 
     private async Task CreateMeshThumbnail(long assetId, CancellationToken? cancellationToken = null)
@@ -549,13 +596,17 @@ public class AssetsService : ServiceBase, IService
         await InsertOrReplaceIcon(assetId, key, ModerationStatus.AwaitingApproval);
     }
 
-    private async Task CreateTeeShirtThumbnail(long assetId, CancellationToken? cancellationToken = null)
+    public async Task SetGameIconFromStream(long placeId, Stream iconContent)
     {
-        var latestVersion = await GetLatestAssetVersion(assetId);
-        var thumbnailToUse = await Rendering.CommandHandler.RequestAssetTeeShirt(assetId, latestVersion.contentId, cancellationToken);
-        var key = await UploadAssetContent(thumbnailToUse, Configuration.ThumbnailsDirectory, "png");
-        await InsertOrReplaceThumbnail(assetId, latestVersion.assetVersionId, key,
-            ModerationStatus.AwaitingApproval);
+        using var image = await Image.LoadAsync(iconContent);
+        image.Mutate(context => context.Resize(420, 420));
+        await using var png = new MemoryStream();
+        await image.SaveAsPngAsync(png);
+        if (png.Length > 5 * 1024 * 1024)
+            throw new ArgumentException("The processed game icon is too large.");
+
+        png.Position = 0;
+        await CreateGameIcon(placeId, png);
     }
 
     private async Task CreateRawImageThumbnail(long assetId, CancellationToken? cancellationToken = null)
@@ -699,6 +750,9 @@ public class AssetsService : ServiceBase, IService
             case Models.Assets.Type.Pants:
                  thumbRequests.Add(CreateClothingThumbnail(assetId, assetType, cancellationToken));
                  break;
+            case Models.Assets.Type.TeeShirt:
+                thumbRequests.Add(CreateClothingThumbnail(assetId, assetType, cancellationToken));
+                break;
             // package stuff
             case Type.Head:
                  thumbRequests.Add(CreateHeadThumbnail(assetId, cancellationToken));
@@ -712,9 +766,6 @@ public class AssetsService : ServiceBase, IService
                 break;
             case Models.Assets.Type.Package:
                 thumbRequests.Add(CreatePackageThumbnail(assetId, cancellationToken));
-                break;
-            case Models.Assets.Type.TeeShirt:
-                thumbRequests.Add(CreateTeeShirtThumbnail(assetId, cancellationToken));
                 break;
             // items without custom icons
             case Models.Assets.Type.Animation:
@@ -753,7 +804,7 @@ public class AssetsService : ServiceBase, IService
             case Type.FrontAccessory:
             case Type.FaceAccessory:
             case Type.WaistAccessory:
-                thumbRequests.Add(CreateAssetThumbnail(assetId, cancellationToken));
+                thumbRequests.Add(CreateAssetThumbnail(assetId, assetType, cancellationToken));
                 break;
             default:
                 Writer.Info(LogGroup.AssetRender, "Unexpected assetType {0}", assetType);
@@ -765,19 +816,28 @@ public class AssetsService : ServiceBase, IService
 
         try
         {
-            Console.WriteLine("Start multi render");
-            //await Task.WhenAll(thumbRequests);
-            Console.WriteLine("End multi render");
+            await Task.WhenAll(thumbRequests);
         }
         catch (System.Exception e)
         {
-            Console.WriteLine("[error] Render failed for {0}:{1}: {2}", assetId, assetType, e.Message);
+            Writer.Info(LogGroup.AssetRender, "Render failed for {0}:{1}: {2}\n{3}", assetId, assetType, e.Message, e.StackTrace);
+            throw;
         }
     }
 
     public void RenderAsset(long assetId, Models.Assets.Type assetType)
     {
-        Task.Run(async () => { await RenderAssetAsync(assetId, assetType); });
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await RenderAssetAsync(assetId, assetType);
+            }
+            catch (Exception e)
+            {
+                Writer.Info(LogGroup.AssetRender, "Background render failed for {0}:{1}: {2}\n{3}", assetId, assetType, e.Message, e.StackTrace);
+            }
+        });
     }
 
     public async Task<CreateResponse> CreateAssetVersion(long assetId, long creatorUserId, long contentId)
@@ -975,7 +1035,16 @@ public class AssetsService : ServiceBase, IService
 
         if (!disableRender)
         {
-            RenderAsset(assetId, assetType);
+            if (assetType is Type.Hat or Type.Gear or Type.HairAccessory or Type.NeckAccessory or
+                Type.ShoulderAccessory or Type.BackAccessory or Type.FrontAccessory or Type.FaceAccessory or
+                Type.WaistAccessory)
+            {
+                await RenderAssetAsync(assetId, assetType);
+            }
+            else
+            {
+                RenderAsset(assetId, assetType);
+            }
         }
 
         return new CreateResponse()

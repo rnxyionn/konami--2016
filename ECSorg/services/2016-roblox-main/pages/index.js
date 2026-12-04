@@ -1,15 +1,10 @@
-import { useEffect } from "react"
-import AuthenticationStore from "../stores/authentication"
+const IndexPage = () => null;
 
-const IndexPage = props => {
-  const auth = AuthenticationStore.useContainer();
-  useEffect(() => {
-    if (auth.isAuthenticated) {
-      window.location.href = '/home';
-    }
-  }, [auth.isAuthenticated]);
-
-  return null;
-}
+export const getServerSideProps = () => ({
+  redirect: {
+    destination: '/index.html',
+    permanent: false,
+  },
+});
 
 export default IndexPage;
